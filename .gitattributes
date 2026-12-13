@@ -1,0 +1,3 @@
+*.cmd text eol=crlf
+*.jsfx text eol=lf
+*.lua text eol=lf

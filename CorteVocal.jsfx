@@ -1,0 +1,251 @@
+desc:Corte Vocal - Silencios y respiraciones
+author:Jean Paul Luna Flores
+version:0.1.0
+tags:voice gate breath podcast dubbing
+options:no_meter
+in_pin:Izquierda
+in_pin:Derecha
+out_pin:Izquierda
+out_pin:Derecha
+slider1:-48<-80,-15,1>-Umbral de silencio (dB RMS)
+slider2:0<0,1,1{Mantener,Quitar}>-Respiraciones
+slider3:-30<-60,-15,1>-Techo de respiración (dB RMS)
+slider4:200<60,800,10>-Pausa mínima (ms)
+slider5:20<0,100,10>-Margen por lado (ms)
+slider6:0<0,2,1{Limpio,Solo lo quitado,Original}>-Escucha
+slider7:0<0,1,1{Conservar tiempos,Juntar}>-Posición al abrir la acción de edición
+
+@init
+ext_nodenorm = 1;
+block_n = floor(srate/100+0.5);
+ext_tail_size = 83*block_n;
+fade_n = floor(srate*0.004);
+// El historial de decisiones es independiente del anillo de audio estéreo.
+levels = 0;
+mute = 1024;
+air = 2048;
+audio_l = 4096;
+audio_r = audio_l + 84*block_n;
+configured = 0;
+
+// Acumula potencia y distancias entre cruces por cero sin mezclar los dos canales.
+function measure(v,offset) instance(power,prev,last,crossings,sum,sum2) local(d) (
+  offset == 0 ? (
+    power = crossings = sum = sum2 = 0;
+    last = -1;
+  ) : (v >= 0) != (prev >= 0) ? (
+    last >= 0 ? (
+      d = offset-last;
+      crossings += 1;
+      sum += d;
+      sum2 += d*d;
+    );
+    last = offset;
+  );
+  power += v*v;
+  prev = v;
+);
+
+// Distingue ruido de banda ancha de tonos periódicos con un número similar de cruces.
+function diffuse() instance(crossings,sum,sum2) (
+  crossings >= 14 && crossings*sum2 > 1.18*sum*sum;
+);
+
+// Una pausa corta queda intacta; al confirmarla se conservan márgenes junto a la voz.
+function classify() local(index,p,b,first,last) (
+  index = frame&1023;
+  p = max(l.power,r.power)/block_n;
+  b = p >= floor_power && p < breath_power && (l.power >= r.power ? l.diffuse() : r.diffuse());
+  levels[index] = 10*log10(max(10^(-12),p));
+  air[index] = b;
+  mute[index] = 0;
+  p < floor_power || (slider2 && b) ? (
+    quiet += 1;
+    quiet >= minimum ? (
+      last = frame-margin;
+      first = quiet == minimum ? frame-quiet+1+(quiet == frame+1 ? 0 : margin) : last;
+      loop(last-first+1,
+        mute[first&1023] = 1;
+        first += 1;
+      );
+    );
+  ) : quiet = 0;
+  frame += 1;
+);
+
+// Anticipar el mínimo permite cerrar desde el inicio sin cortar la palabra siguiente.
+function configure() (
+  floor_power = 10^(slider1/10);
+  breath_power = 10^(slider3/10);
+  margin = floor(slider5/10+0.5);
+  minimum = max(2*margin+1,floor(slider4/10+0.5));
+  delay_frames = minimum+2;
+  pdc_delay = block_n*delay_frames;
+  pdc_bot_ch = 0;
+  pdc_top_ch = 2;
+  configured != pdc_delay ? (
+    configured = pdc_delay;
+    frame = offset = cursor = quiet = 0;
+    memset(mute,0,2048);
+    memset(levels,-120,1024);
+    memset(audio_l,0,pdc_delay);
+    memset(audio_r,0,pdc_delay);
+    solo = slider6 == 1;
+    original = slider6 == 2;
+  );
+);
+
+@slider
+configure();
+
+@block
+// Leer también los cambios directos de @gfx aunque no haya automatización.
+configure();
+
+@sample
+// 1. Leer el bloque anticipado y medir el nuevo antes de sustituir las muestras.
+dry_l = audio_l[cursor];
+dry_r = audio_r[cursor];
+audio_l[cursor] = spl0;
+audio_r[cursor] = spl1;
+l.measure(spl0,offset);
+r.measure(spl1,offset);
+
+// 2. Fundir durante 4 ms dentro del material que queda a cada lado de un corte.
+read_frame = (frame-delay_frames)&1023;
+gain = 1-mute[read_frame];
+offset < fade_n && mute[(read_frame-1)&1023] ? gain *= offset/fade_n;
+block_n-offset <= fade_n && mute[(read_frame+1)&1023] ? gain *= (block_n-offset-1)/fade_n;
+solo += ((slider6 == 1)-solo)*0.02;
+original += ((slider6 == 2)-original)*0.02;
+listen = original + solo*(1-gain) + (1-original-solo)*gain;
+spl0 = dry_l*listen;
+spl1 = dry_r*listen;
+(cursor += 1) >= pdc_delay ? cursor = 0;
+(offset += 1) >= block_n ? (
+  classify();
+  offset = 0;
+);
+
+@gfx 760 480
+// Traduce la paleta RGB a los componentes de dibujo del panel.
+function color(c) (
+  gfx_set(((c>>16)&255)/255,((c>>8)&255)/255,(c&255)/255,1);
+);
+
+// Alinea una etiqueta dentro de su columna.
+function text(x,y,w,h,str,font,c,align) (
+  color(c);
+  gfx_setfont(font);
+  gfx_x=x;
+  gfx_y=y;
+  gfx_drawstr(str,4|align,x+w,y+h);
+);
+
+// Comprueba la interacción en las mismas coordenadas que usa el lienzo.
+function inside(x,y,w,h) (
+  mx >= x && mx < x+w && my >= y && my < y+h;
+);
+
+// Envía los ajustes del panel al anfitrión, incluidos cambios de automatización.
+function setparam(id,v) (
+  slider(id) != v ? (
+    slider(id)=v;
+    slider_automate(2^(id-1));
+  );
+);
+
+// Presenta una opción de un grupo de selección.
+function choice(x,y,w,str,id,v) local(over,active) (
+  over = inside(x,y,w,32);
+  over && click ? setparam(id,v);
+  active = slider(id) == v;
+  color(active ? mint : over ? 0x405064 : 0x293748);
+  gfx_rect(x,y,w,32);
+  text(x,y,w,32,str,2,active ? bg : white,1);
+);
+
+// Ajusta el control por arrastre o rueda y muestra la unidad junto al valor.
+function control(x,y,id,title,lo,hi,step,unit) local(over,v,px) (
+  over = inside(x-5,y+19,344,26);
+  over && click ? drag = id;
+  drag == id ? setparam(id,lo+step*floor(0.5+min(1,max(0,(mx-x)/334))*(hi-lo)/step));
+  over && wheel ? setparam(id,min(hi,max(lo,slider(id)+sign(wheel)*step)));
+  v=slider(id);
+  px=x+334*(v-lo)/(hi-lo);
+  text(x,y,260,22,title,2,white,0);
+  sprintf(#v,"%d %s",v,unit);
+  text(x+252,y,82,22,#v,2,mint,2);
+  color(0x405064);
+  gfx_rect(x,y+31,334,4);
+  color(mint);
+  gfx_rect(x,y+31,px-x,4);
+  gfx_circle(px,y+33,over || drag == id ? 7 : 5,1);
+);
+
+bg=0x111923;
+mint=0x56e1c1;
+amber=0xffb866;
+white=0xf0f4fb;
+dim=0xa9bccd;
+gfx_setfont(1,"Segoe UI",15);
+gfx_setfont(2,"Segoe UI",16,'b');
+gfx_setfont(3,"Segoe UI",23,'b');
+gfx_setimgdim(0,760,480);
+gfx_dest=0;
+color(bg);
+gfx_rect(0,0,760,480);
+mx=mouse_x*760/max(1,gfx_w);
+my=mouse_y*480/max(1,gfx_h);
+click=(mouse_cap&1) && !held;
+held=mouse_cap&1;
+!held ? drag=0;
+wheel=mouse_wheel;
+mouse_wheel=0;
+
+// Historial de siete segundos ya procesados. La línea punteada señala el umbral de silencio.
+text(22,10,365,33,"Silencios y respiraciones",3,white,0);
+text(421,12,90,30,"Voz",2,mint,2);
+text(522,12,103,30,"Posible aire",2,amber,2);
+text(638,12,99,30,"Silenciado",2,0x899dba,2);
+color(0x09121b);
+gfx_rect(22,53,716,120);
+gf=frame-delay_frames-700;
+gx=30;
+loop(700,
+  gi=gf&1023;
+  height=min(108,max(1,(levels[gi]+90)*1.2));
+  color(mute[gi] ? 0x52667d : air[gi] ? amber : mint);
+  gfx_line(gx,166,gx,166-height);
+  gx+=1;
+  gf+=1;
+);
+gy=166-1.2*(slider1+90);
+color(white);
+gx=30;
+loop(70,gfx_line(gx,gy,gx+4,gy); gx+=10;);
+control(28,184,1,"Umbral de silencio",-80,-15,1,"dB");
+control(398,184,3,"Techo de respiración",-60,-15,1,"dB");
+control(28,238,4,"Pausa mínima",60,800,10,"ms");
+control(398,238,5,"Margen por lado",0,100,10,"ms");
+text(22,296,138,32,"Respiraciones",2,white,0);
+choice(162,296,117,"Mantener",2,0);
+choice(283,296,96,"Quitar",2,1);
+text(390,296,345,32,slider2 && slider3 <= slider1 ? "Sube el techo por encima del umbral." :
+  slider2 ? "Detecta aire entre el umbral y el techo." : "Se conserva el aire por encima del umbral.",1,slider2 ? amber : dim,2);
+text(22,338,138,32,"Escuchar",2,white,0);
+choice(162,338,117,"Limpio",6,0);
+choice(283,338,148,"Solo lo quitado",6,1);
+choice(435,338,112,"Original",6,2);
+sprintf(#delay,"Anticipación: %d ms",delay_frames*10);
+text(550,338,185,32,#delay,1,dim,2);
+text(22,380,140,32,"Al editar",2,white,0);
+choice(162,380,180,"Conservar tiempos",7,0);
+choice(346,380,149,"Juntar tomas",7,1);
+text(506,380,229,32,"Solo para la acción de edición",1,dim,2);
+text(22,418,716,25,slider6 == 1 ? "Si escuchas palabras, baja el umbral o el techo. Vuelve a Limpio antes de exportar." :
+  "Para cortar o juntar, ejecuta la acción «Corte Vocal - Editar pausas» en REAPER.",1,slider6 == 1 ? amber : white,0);
+text(22,444,716,25,"Jean Paul Luna Flores    /    OpenCode · GPT-6.3 Astra",1,dim,0);
+gfx_dest=-1;
+gfx_x=gfx_y=0;
+gfx_blit(0,1,0,0,0,760,480,0,0,gfx_w,gfx_h);
